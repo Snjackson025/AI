@@ -33,3 +33,10 @@ export interface ChatMessage {
   role: 'user' | 'model';
   parts: { text: string }[];
 }
+
+/** One thing the user asked the receptionist to remember about them.
+ *  Stored in localStorage on the user's device only (see services/memory.ts). */
+export interface UserFact {
+  text: string;
+  savedAt: string;
+}
