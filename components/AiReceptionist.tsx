@@ -1,17 +1,46 @@
-
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { getReceptionistStream } from '../services/geminiService';
-import { ChatMessage } from '../types';
+import { detectLiveIntent, fetchWeather, fetchNews, formatLiveContext } from '../services/liveData';
+import { loadHistory, saveHistory, loadFacts, saveFact, clearMemory, factsContext } from '../services/memory';
+import { ChatMessage, UserFact } from '../types';
+
+const DEFAULT_GREETING: ChatMessage = {
+  role: 'model',
+  parts: [{ text: "OmniFlow Concierge initialized. Ready to automate your service empire. I remember our chats on this device — tell me something with \"remember that...\" and I will keep it." }]
+};
+
+// Browser speech recognition (Chrome/Edge) for voice input. Safari and
+// Firefox do not expose it — the mic button hides itself there instead of
+// pretending to listen.
+type SpeechRecognitionCtor = new () => {
+  lang: string;
+  interimResults: boolean;
+  onresult: ((event: any) => void) | null;
+  onerror: ((event: any) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+};
+
+function getSpeechRecognition(): SpeechRecognitionCtor | null {
+  const w = window as any;
+  return w.SpeechRecognition || w.webkitSpeechRecognition || null;
+}
 
 const AiReceptionist: React.FC = () => {
   const [isOpen, setIsOpen] = useState(false);
-  const [messages, setMessages] = useState<ChatMessage[]>([
-    { role: 'model', parts: [{ text: "OmniFlow Concierge initialized. Ready to automate your service empire." }] }
-  ]);
+  const [messages, setMessages] = useState<ChatMessage[]>(() => {
+    const saved = loadHistory();
+    return saved && saved.length > 0 ? saved : [DEFAULT_GREETING];
+  });
+  const [facts, setFacts] = useState<UserFact[]>(() => loadFacts());
   const [currentResponse, setCurrentResponse] = useState('');
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  const [isListening, setIsListening] = useState(false);
+  const [liveNote, setLiveNote] = useState('');
   const chatEndRef = useRef<HTMLDivElement>(null);
+  const recognitionRef = useRef<InstanceType<SpeechRecognitionCtor> | null>(null);
 
   const scrollToBottom = useCallback(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -21,24 +50,119 @@ const AiReceptionist: React.FC = () => {
     if (isOpen) scrollToBottom();
   }, [messages, currentResponse, isOpen, scrollToBottom]);
 
+  // Remember the conversation across sessions, on this device only.
+  useEffect(() => {
+    saveHistory(messages);
+  }, [messages]);
+
+  const pushModelMessage = useCallback((text: string) => {
+    setMessages(prev => [...prev, { role: 'model', parts: [{ text }] }]);
+  }, []);
+
+  const handleClearMemory = useCallback(() => {
+    clearMemory();
+    setFacts([]);
+    setMessages([DEFAULT_GREETING]);
+    setLiveNote('');
+  }, []);
+
+  const handleMic = useCallback(() => {
+    const Ctor = getSpeechRecognition();
+    if (!Ctor) {
+      pushModelMessage("Voice input is not available in this browser — type your message instead. Chrome and Edge support voice input here.");
+      return;
+    }
+    if (isListening) {
+      recognitionRef.current?.stop();
+      return;
+    }
+    try {
+      const recognition = new Ctor();
+      recognition.lang = 'en-US';
+      recognition.interimResults = false;
+      recognition.onresult = (event: any) => {
+        const heard = event.results?.[0]?.[0]?.transcript as string | undefined;
+        if (heard) setInput(heard);
+      };
+      recognition.onerror = () => {
+        setIsListening(false);
+        pushModelMessage("I could not hear that — the microphone did not pick anything up. Try again or type it.");
+      };
+      recognition.onend = () => setIsListening(false);
+      recognitionRef.current = recognition;
+      recognition.start();
+      setIsListening(true);
+    } catch {
+      setIsListening(false);
+      pushModelMessage("Voice input failed to start in this browser — type your message instead.");
+    }
+  }, [isListening, pushModelMessage]);
+
   const handleSend = async () => {
     if (!input.trim() || isLoading) return;
-    
+
     const userText = input;
     setInput('');
-    
-    // Manage context window: only keep last 10 messages for speed and token efficiency
-    const recentHistory = messages.slice(-10);
-    const newHistory: ChatMessage[] = [...recentHistory, { role: 'user', parts: [{ text: userText }] }];
-    
-    setMessages(prev => [...prev, { role: 'user', parts: [{ text: userText }] }]);
+    setLiveNote('');
+
+    const shownHistory: ChatMessage[] = [...messages, { role: 'user', parts: [{ text: userText }] }];
+    setMessages(shownHistory);
+
+    // "remember that ..." — stored on this device, answered locally, no API call.
+    const rememberMatch = userText.match(/^remember\s+(?:that\s+|my\s+|this\s+)?(.+)$/i);
+    if (rememberMatch && rememberMatch[1].trim().length > 1) {
+      const updated = saveFact(rememberMatch[1].trim());
+      setFacts(updated);
+      pushModelMessage(`Got it — I'll remember that: "${rememberMatch[1].trim()}" Say "forget everything" any time to wipe what I remember.`);
+      return;
+    }
+
+    // "what do you remember about me" — answered from local memory only.
+    if (/what do you remember/i.test(userText)) {
+      if (facts.length === 0) {
+        pushModelMessage("I don't have anything remembered about you yet on this device. Tell me something with \"remember that...\" and I'll keep it.");
+      } else {
+        pushModelMessage(`Here is what you asked me to remember:\n${facts.map(f => `- ${f.text}`).join('\n')}`);
+      }
+      return;
+    }
+
+    // "forget everything" — wipe local memory, no API call.
+    if (/forget (everything|all|what you remember)/i.test(userText)) {
+      handleClearMemory();
+      return;
+    }
+
     setIsLoading(true);
     setCurrentResponse('');
 
     try {
-      const stream = await getReceptionistStream(newHistory);
+      // Live weather / news: fetch from keyless sources first, hand the
+      // fetched data (with its fetch time) to the model as context.
+      // A failed fetch is reported honestly — never invented.
+      let liveContext = factsContext(facts);
+      const intent = detectLiveIntent(userText);
+      if (intent) {
+        if (intent.kind === 'weather') {
+          const weather = await fetchWeather(intent.place);
+          liveContext += formatLiveContext(intent, weather, null);
+          setLiveNote(weather
+            ? `Live weather for ${weather.place} — fetched ${new Date(weather.fetchedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.`
+            : 'Live weather fetch failed — I will say so rather than guess.');
+        } else {
+          const news = await fetchNews();
+          liveContext += formatLiveContext(intent, null, news);
+          setLiveNote(news
+            ? `Live headlines — fetched ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.`
+            : 'Live headlines fetch failed — I will say so rather than guess.');
+        }
+      }
+
+      // Manage context window: only keep last 10 messages for speed and token efficiency
+      const recentHistory = shownHistory.slice(-10);
+      const stream = await getReceptionistStream(recentHistory, liveContext);
       let fullText = '';
-      
+
       for await (const chunk of stream) {
         const text = chunk.text;
         if (text) {
@@ -46,7 +170,7 @@ const AiReceptionist: React.FC = () => {
           setCurrentResponse(fullText);
         }
       }
-      
+
       setMessages(prev => [...prev, { role: 'model', parts: [{ text: fullText }] }]);
       setCurrentResponse('');
     } catch (error) {
@@ -56,6 +180,8 @@ const AiReceptionist: React.FC = () => {
       setIsLoading(false);
     }
   };
+
+  const micSupported = getSpeechRecognition() !== null;
 
   return (
     <div className="fixed bottom-8 right-8 z-[60]">
@@ -76,19 +202,27 @@ const AiReceptionist: React.FC = () => {
                   </div>
                   <span className="text-[10px] font-black text-white/50 uppercase tracking-[0.2em]">Operational</span>
                 </div>
+                <div className="text-[10px] text-white/60 mt-1">
+                  Memory on{facts.length > 0 ? ` · remembers ${facts.length} thing${facts.length === 1 ? '' : 's'} about you` : ' · nothing remembered yet'}
+                </div>
               </div>
             </div>
-            <button onClick={() => setIsOpen(false)} className="bg-black/20 hover:bg-black/40 p-3 rounded-2xl transition-all relative z-10 border border-white/10">
-              <i className="fas fa-chevron-down"></i>
-            </button>
+            <div className="flex flex-col space-y-2 relative z-10">
+              <button onClick={() => setIsOpen(false)} title="Minimize" className="bg-black/20 hover:bg-black/40 p-3 rounded-2xl transition-all border border-white/10">
+                <i className="fas fa-chevron-down"></i>
+              </button>
+              <button onClick={handleClearMemory} title="Clear memory — forget this chat and everything remembered" className="bg-black/20 hover:bg-red-500/60 p-3 rounded-2xl transition-all border border-white/10">
+                <i className="fas fa-trash"></i>
+              </button>
+            </div>
           </div>
-          
+
           <div className="flex-1 overflow-y-auto p-8 space-y-8 bg-slate-900/20 custom-scrollbar">
             {messages.map((m, i) => (
               <div key={i} className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}>
-                <div className={`max-w-[85%] p-5 rounded-[24px] text-sm leading-relaxed shadow-sm ${
-                  m.role === 'user' 
-                    ? 'bg-indigo-600 text-white rounded-br-none' 
+                <div className={`max-w-[85%] p-5 rounded-[24px] text-sm leading-relaxed shadow-sm whitespace-pre-line ${
+                  m.role === 'user'
+                    ? 'bg-indigo-600 text-white rounded-br-none'
                     : 'bg-white/5 border border-white/10 text-slate-300 rounded-bl-none backdrop-blur-sm'
                 }`}>
                   {m.parts[0].text}
@@ -97,25 +231,39 @@ const AiReceptionist: React.FC = () => {
             ))}
             {currentResponse && (
               <div className="flex justify-start">
-                <div className="max-w-[85%] p-5 rounded-[24px] text-sm leading-relaxed bg-white/5 border border-white/10 text-slate-300 rounded-bl-none backdrop-blur-sm">
+                <div className="max-w-[85%] p-5 rounded-[24px] text-sm leading-relaxed bg-white/5 border border-white/10 text-slate-300 rounded-bl-none backdrop-blur-sm whitespace-pre-line">
                   {currentResponse}
                   <span className="inline-block w-2 h-4 bg-indigo-500 animate-pulse ml-2 align-middle"></span>
                 </div>
+              </div>
+            )}
+            {liveNote && (
+              <div className="flex justify-start">
+                <div className="text-[11px] text-indigo-300/80 italic px-2">{liveNote}</div>
               </div>
             )}
             <div ref={chatEndRef} />
           </div>
 
           <div className="p-6 bg-black/40 border-t border-white/5 flex space-x-4">
-            <input 
-              type="text" 
+            <input
+              type="text"
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && handleSend()}
               placeholder="Query the automation system..."
               className="flex-1 bg-white/5 border border-white/10 rounded-2xl px-6 py-4 text-sm text-white focus:outline-none focus:ring-2 focus:ring-indigo-500/50 transition-all"
             />
-            <button 
+            {micSupported && (
+              <button
+                onClick={handleMic}
+                title={isListening ? 'Stop listening' : 'Speak your message'}
+                className={`w-14 h-14 rounded-2xl flex items-center justify-center transition-all shrink-0 ${isListening ? 'bg-red-500 text-white animate-pulse' : 'bg-white/5 border border-white/10 text-slate-300 hover:bg-white/10'}`}
+              >
+                <i className={`fas ${isListening ? 'fa-stop' : 'fa-microphone'}`}></i>
+              </button>
+            )}
+            <button
               onClick={handleSend}
               disabled={isLoading || !input.trim()}
               className="bg-indigo-600 text-white w-14 h-14 rounded-2xl flex items-center justify-center hover:bg-indigo-500 disabled:opacity-20 transition-all shadow-xl shadow-indigo-600/20 shrink-0"
@@ -125,7 +273,7 @@ const AiReceptionist: React.FC = () => {
           </div>
         </div>
       ) : (
-        <button 
+        <button
           onClick={() => setIsOpen(true)}
           className="group relative w-24 h-24 flex items-center justify-center transition-all duration-500 hover:scale-110"
         >

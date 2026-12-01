@@ -119,11 +119,13 @@ const AiDialer: React.FC = () => {
         config: {
           responseModalities: [Modality.AUDIO],
           outputAudioTranscription: {},
-          systemInstruction: `You are a high-performance OmniFlow Sales Agent. 
-          Target Number: ${phoneNumber}. 
+          systemInstruction: `You are a high-performance OmniFlow Sales Agent.
+          Target Number: ${phoneNumber}.
           Services: Cleaning, Tech, Spiritual, T-Shirts.
-          Rule: Be extremely professional and direct. Do not sound robotic. 
-          Goal: Secure a follow-up appointment or estimate booking.`,
+          Rule: Be extremely professional and direct. Do not sound robotic.
+          Goal: Secure a follow-up appointment or estimate booking.
+          Honesty: If you do not know something, say "I do not know that yet. I will not guess." Never invent a price, fact, or date. Quote estimates are ranges, never promises.
+          You work for Saul Jackson's OmniFlow AI (Snjackson025/AI), part of his project ecosystem alongside FoxMail, CALL-VARS, and the three-leg hub — if the person asks about those, answer from what you know and never guess at details you were not given.`,
           speechConfig: {
             voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Zephyr' } }
           }
